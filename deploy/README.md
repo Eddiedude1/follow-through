@@ -168,6 +168,29 @@ Services running isn't the same as working — confirm the real pipeline end to 
 
 If you restarted the bot service several times while testing (common while debugging), Telegram may redeliver the same unacknowledged message each time it comes back up, creating a few duplicate rows in the `notes` table. This is harmless — no duplicate commitments or reminders result, since those only get created once the agent reaches that point successfully — but if you want to tidy them up, see the `sqlite3`/Python-script examples below.
 
+## 10. Health check and API key rotation
+
+A bot that fails quietly is worse than one that fails loudly: in December 2026 the Anthropic API key expired and the bot answered nothing for about three weeks before anyone noticed. Two things prevent a repeat.
+
+**The hourly health check** (`follow_through/healthcheck.py`) runs from cron, outside the bot, so it still works when the bot is stuck. It checks that both systemd services are `active`, that the Anthropic key is accepted (`GET /v1/models`, which uses no tokens), and that the Telegram bot token is accepted (`getMe`). If anything is wrong it messages you on Telegram, and it repeats an identical alert no more than once every 6 hours. Add it with `crontab -e` (type the line directly rather than pasting it, for the reason given in section 7):
+
+```
+0 * * * * cd /home/<username>/follow-through && .venv/bin/python -m follow_through.healthcheck >> healthcheck.log 2>&1
+```
+
+What a health-check message means:
+
+| Message | What to do |
+|---|---|
+| `Anthropic API key was rejected (HTTP 401)` | The key expired or was revoked. Create a new one in the Anthropic console, edit `ANTHROPIC_API_KEY` in `.env`, then `sudo systemctl restart follow-through-bot`. |
+| `Telegram bot token was rejected` | The token was revoked. Reissue it via `@BotFather`, update `TELEGRAM_BOT_TOKEN` in `.env`, restart both services. |
+| `service ... is not active (activating)` | The service is crash-looping. Check `journalctl -u <service> -n 40 --no-pager -o cat`. |
+| `... unreachable` | The Pi can't reach the internet or DNS is failing. Check the router, then the Troubleshooting section below. |
+
+If the Pi or its network is down entirely, the health check can't message you either; a silent day is the signal.
+
+**API key hygiene.** When you create the key in the Anthropic console, choose its expiration deliberately and write the date down (a key set to expire is exactly what caused the outage above). Set a monthly spend limit on the workspace, give the key a dedicated name such as `rambo-pi`, and keep `.env` readable only by you (`chmod 600 .env`). To rotate: edit the `ANTHROPIC_API_KEY=` line in `.env`, then `sudo systemctl restart follow-through-bot` (the bot only reads `.env` at startup; the scheduler never calls Claude).
+
 ## Tools installed on the Pi
 
 A summary of everything installed outside the Python virtualenv, and why:
@@ -190,6 +213,12 @@ sqlite3 follow_through.db "SELECT * FROM commitments;"
 ```
 
 ## Troubleshooting
+
+**The bot says "I can't reach Claude: my API key was rejected" or "...no credit left":**
+Those two replies are deliberate: Claude refused the call. Rotate the key (section 10) or add credit in the Anthropic console, then restart `follow-through-bot`.
+
+**The bot replies "I only read text messages for now":**
+Expected. Photos, stickers, voice notes and files (and captions on photos) aren't read; type the note out instead.
 
 **`telegram.error.TimedOut` on startup or when sending a message, with no other error:**
 - Confirm the Pi is actually using the network interface you think it is:

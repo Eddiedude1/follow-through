@@ -30,6 +30,7 @@ A few things worth knowing about this architecture:
 - **`asyncio.to_thread` matters.** Without it, the (blocking) call out to Claude's API would freeze the bot's connection to Telegram itself — this was a real bug caught deploying to a Raspberry Pi 3, where the API round trip was slow enough to time out Telegram's own long-poll connection.
 - **Three separate systemd services, one shared SQLite file.** The bot writes new notes/commitments; the scheduler only reads reminders and marks them sent; the backup service only reads the whole DB to copy it. None of them talk to each other directly — the database is the shared state.
 - **Backups are two hops, not one.** The app only ever writes to a local folder on the SD card; `rclone` (via cron, outside the app entirely) is what actually gets a copy off the Pi and into Google Drive.
+- **The health check lives outside the app too.** An hourly cron job (`follow_through/healthcheck.py`) checks the services and that the Claude and Telegram credentials are still accepted, and messages you on Telegram if not. It deliberately doesn't depend on the bot process, so it still works when the bot is stuck.
 
 ### Telegram integration
 
@@ -60,10 +61,21 @@ uv run python -m follow_through.feedback address <id> <commit>   # mark one addr
 ```bash
 uv sync
 cp .env.example .env   # fill in your own secrets
-uv run pytest          # 61 tests
+uv run pytest
 ```
 
 For a full from-scratch deployment (flashing a Raspberry Pi, Telegram bot setup, cloud backups, systemd services, troubleshooting), see [`deploy/README.md`](deploy/README.md).
+
+## When something breaks
+
+A silent bot is the failure mode that matters most here, so the app tries to say what is wrong instead of going quiet:
+
+- If Claude rejects the API key (expired or revoked) or the account runs out of credit, the bot replies with exactly that, instead of a generic error.
+- Photos, stickers, voice notes and files get "I only read text messages for now" rather than silence.
+- If one reminder can't be sent, the scheduler logs it, keeps sending the others, and retries that one on its next cycle.
+- An hourly health check messages you on Telegram if a service is down or a credential has stopped working.
+
+Setup and what each message means: [`deploy/README.md`](deploy/README.md#10-health-check-and-api-key-rotation).
 
 ## License
 
