@@ -25,3 +25,4 @@ logs/
 
 # superpowers execution scratch (ledger, briefs, review packages)
 .superpowers/
+healthcheck_state.json
