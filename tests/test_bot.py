@@ -2,10 +2,12 @@ import asyncio
 import logging
 import time
 
+import anthropic
 import pytest
 
 from follow_through import agent, bot, config, db
 from tests.conftest import (
+    make_anthropic_error,
     FakeChat,
     FakeContext,
     FakeUpdate,
@@ -209,6 +211,44 @@ async def test_handle_error_logs_the_exception(fake_update, fake_context, caplog
     with caplog.at_level(logging.ERROR):
         await bot.handle_error(fake_update, fake_context)
     assert "boom" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_handle_error_says_the_claude_key_was_rejected(fake_update, fake_context):
+    fake_context.error = make_anthropic_error(anthropic.AuthenticationError, 401, "invalid x-api-key")
+    await bot.handle_error(fake_update, fake_context)
+    sent = fake_update.effective_chat.sent
+    assert len(sent) == 1
+    assert "API key was rejected" in sent[0] and "ANTHROPIC_API_KEY" in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_handle_error_treats_permission_denied_as_a_key_problem(fake_update, fake_context):
+    fake_context.error = make_anthropic_error(anthropic.PermissionDeniedError, 403, "forbidden")
+    await bot.handle_error(fake_update, fake_context)
+    assert "API key was rejected" in fake_update.effective_chat.sent[0]
+
+
+@pytest.mark.asyncio
+async def test_handle_error_says_when_credit_ran_out(fake_update, fake_context):
+    fake_context.error = make_anthropic_error(
+        anthropic.BadRequestError, 400, "Your credit balance is too low to access the Anthropic API")
+    await bot.handle_error(fake_update, fake_context)
+    assert "no credit" in fake_update.effective_chat.sent[0]
+
+
+@pytest.mark.asyncio
+async def test_handle_error_does_not_call_other_bad_requests_billing(fake_update, fake_context):
+    fake_context.error = make_anthropic_error(anthropic.BadRequestError, 400, "messages: field required")
+    await bot.handle_error(fake_update, fake_context)
+    assert fake_update.effective_chat.sent == ["Something went wrong handling that. Try again?"]
+
+
+@pytest.mark.asyncio
+async def test_handle_error_keeps_the_generic_reply_for_other_errors(fake_update, fake_context):
+    fake_context.error = RuntimeError("boom")
+    await bot.handle_error(fake_update, fake_context)
+    assert fake_update.effective_chat.sent == ["Something went wrong handling that. Try again?"]
 
 
 def test_build_app_registers_an_error_handler(tmp_path, monkeypatch):

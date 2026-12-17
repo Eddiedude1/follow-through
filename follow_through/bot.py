@@ -291,12 +291,33 @@ async def handle_button(update, context) -> None:
     await _BUTTON_HANDLERS[action](conn, query, commitment_id, context)
 
 
+_GENERIC_ERROR_MESSAGE = "Something went wrong handling that. Try again?"
+_CLAUDE_KEY_REJECTED_MESSAGE = (
+    "I can't reach Claude: my API key was rejected (expired or revoked). "
+    "Replace ANTHROPIC_API_KEY in .env on the Pi and restart follow-through-bot."
+)
+_CLAUDE_NO_CREDIT_MESSAGE = (
+    "I can't reach Claude: the Anthropic account has no credit left. "
+    "Add credit in the Anthropic console."
+)
+
+
+def _claude_failure_message(error: BaseException | None) -> str | None:
+    # A rejected key or an empty balance fails every message until someone acts,
+    # so say so plainly. Any other error keeps the generic reply.
+    if isinstance(error, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+        return _CLAUDE_KEY_REJECTED_MESSAGE
+    if isinstance(error, anthropic.BadRequestError) and "credit balance" in str(error).lower():
+        return _CLAUDE_NO_CREDIT_MESSAGE
+    return None
+
+
 async def handle_error(update, context) -> None:
     logger.error("Unhandled exception in bot handler", exc_info=context.error)
     if update is not None and getattr(update, "effective_chat", None) is not None:
         try:
             await update.effective_chat.send_message(
-                "Something went wrong handling that. Try again?"
+                _claude_failure_message(context.error) or _GENERIC_ERROR_MESSAGE
             )
         except Exception:
             pass

@@ -1,5 +1,6 @@
 import itertools
 
+import httpx
 import pytest
 
 from follow_through import config, db
@@ -90,6 +91,17 @@ class FakeTelegramMessage:
 class FakeChat:
     def __init__(self, id=1):
         self.id = id
+        self.sent = []
+
+    async def send_message(self, text):
+        self.sent.append(text)
+
+
+def make_anthropic_error(cls, status, message):
+    """Build an anthropic SDK error (e.g. AuthenticationError) without a network call."""
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    response = httpx.Response(status, request=request)
+    return cls(message, response=response, body=None)
 
 
 class FakeUpdate:
