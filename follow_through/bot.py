@@ -1,6 +1,9 @@
 import asyncio
 import logging
-from datetime import date, datetime, timedelta, timezone
+import subprocess
+from pathlib import Path
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import anthropic
 import telegram
@@ -11,6 +14,19 @@ from follow_through import agent, config, db
 
 logger = logging.getLogger(__name__)
 
+# How many recent chat entries (user + bot turns) the agent gets as context,
+# so replies like "that one is completed" can be resolved.
+HISTORY_LIMIT = 10
+
+# Single source of truth for the commands: drives /help and the menu Telegram
+# shows when you type "/". A test keeps this in step with the registered handlers.
+BOT_COMMANDS = [
+    ("open", "List open commitments"),
+    ("week", "What's due this week"),
+    ("feedback", "Flag something that felt off (reply to a message)"),
+    ("help", "Show available commands"),
+]
+
 
 def _is_authorized_chat(chat_id) -> bool:
     configured = config.TELEGRAM_CHAT_ID
@@ -20,7 +36,25 @@ def _is_authorized_chat(chat_id) -> bool:
 
 
 def _reply_text_or_fallback(text: str) -> str:
-    return text if text and text.strip() else "(no response text)"
+    if not text or not text.strip():
+        return "(no response text)"
+    # Replies go out as plain text, so markdown bold shows up as literal **.
+    return text.replace("**", "")
+
+
+def _remember(context, role: str, text: str) -> None:
+    history = context.bot_data.setdefault("history", [])
+    history.append({"role": role, "content": text})
+    del history[:-HISTORY_LIMIT]
+
+
+def _today() -> date:
+    return datetime.now(ZoneInfo(config.TIMEZONE)).date()
+
+
+def _format_commitment_line(commitment: dict, today: date) -> str:
+    overdue = ", overdue" if commitment["due"] < today.isoformat() else ""
+    return f"- #{commitment['id']} {commitment['act']} (due {commitment['due']}{overdue})"
 
 
 def _build_commitment_keyboard(commitment_id: int) -> InlineKeyboardMarkup:
@@ -91,16 +125,79 @@ async def handle_message(update, context) -> None:
 
     client = context.bot_data["client"]
     before_ids = {c["id"] for c in db.list_open_commitments(conn)}
-    result = await asyncio.to_thread(agent.run_agent, conn, update.message.text, client)
+    history = list(context.bot_data.get("history", []))
+    result = await asyncio.to_thread(
+        agent.run_agent, conn, update.message.text, client, history=history
+    )
     after = db.list_open_commitments(conn)
     new_commitments = [c for c in after if c["id"] not in before_ids]
 
-    await update.message.reply_text(_reply_text_or_fallback(result.final_text))
+    reply = _reply_text_or_fallback(result.final_text)
+    _remember(context, "user", update.message.text)
+    _remember(context, "assistant", reply)
+    await update.message.reply_text(reply)
     for commitment in new_commitments:
         await update.message.reply_text(
             f"{commitment['act']} — due {commitment['due']}",
             reply_markup=_build_commitment_keyboard(commitment["id"]),
         )
+
+
+def _git_version() -> str:
+    # Which code produced a given reply; saved with every feedback flag.
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).parent,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        return result.stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+async def handle_feedback(update, context) -> None:
+    if not _is_authorized_chat(update.effective_chat.id):
+        return
+
+    parts = (update.message.text or "").split(maxsplit=1)
+    note = parts[1].strip() if len(parts) > 1 else ""
+    replied_to = update.message.reply_to_message
+    replied_to_text = (replied_to.text or "") if replied_to is not None else ""
+
+    if not note and not replied_to_text:
+        await update.message.reply_text(
+            "Reply to a message with /feedback and a few words, "
+            "or send /feedback followed by what felt off."
+        )
+        return
+
+    # Deliberately no model call and no entry in the chat history: flags are
+    # about the conversation, so they must not become part of it.
+    flag_id = db.insert_feedback(
+        context.bot_data["conn"],
+        note,
+        replied_to_text,
+        list(context.bot_data.get("history", [])),
+        context.bot_data.get("code_version", "unknown"),
+    )
+    await update.message.reply_text(f"Logged #{flag_id}")
+
+
+async def handle_help(update, context) -> None:
+    if not _is_authorized_chat(update.effective_chat.id):
+        return
+
+    lines = [f"/{name} - {description}" for name, description in BOT_COMMANDS]
+    await update.message.reply_text(
+        "Commands:\n"
+        + "\n".join(lines)
+        + "\n\nOr just send a message: tell me what she mentioned, "
+        "say when something is done, or ask me for ideas."
+    )
 
 
 async def handle_open(update, context) -> None:
@@ -112,9 +209,10 @@ async def handle_open(update, context) -> None:
     if not commitments:
         await update.message.reply_text("Nothing open right now.")
         return
+    today = _today()
     for commitment in commitments:
         await update.message.reply_text(
-            f"- {commitment['act']} (due {commitment['due']})",
+            _format_commitment_line(commitment, today),
             reply_markup=_build_done_dismiss_keyboard(commitment["id"]),
         )
 
@@ -126,18 +224,27 @@ async def handle_week(update, context) -> None:
     conn = context.bot_data["conn"]
     client = context.bot_data.get("client")
 
-    cutoff = (datetime.now(timezone.utc) + timedelta(days=7)).date().isoformat()
+    today = _today()
+    cutoff = (today + timedelta(days=7)).isoformat()
     due_this_week = [c for c in db.list_open_commitments(conn) if c["due"] <= cutoff]
 
     if due_this_week:
-        lines = [f"- {c['act']} (due {c['due']})" for c in due_this_week]
-        await update.message.reply_text("Due this week:\n" + "\n".join(lines))
+        lines = [_format_commitment_line(c, today) for c in due_this_week]
+        week_text = "Due this week:\n" + "\n".join(lines)
     else:
-        await update.message.reply_text("Nothing due this week.")
+        week_text = "Nothing due this week."
+    await update.message.reply_text(week_text)
+    shown = [week_text]
 
     suggestion = await asyncio.to_thread(agent.get_proactive_suggestion, conn, client)
     if suggestion is not None:
-        await update.message.reply_text(f"Idea: {suggestion}")
+        idea_text = f"Idea: {suggestion}"
+        await update.message.reply_text(idea_text)
+        shown.append(idea_text)
+
+    # Remember what the user saw, so a follow-up like "that one is done" has a referent.
+    _remember(context, "user", "/week")
+    _remember(context, "assistant", "\n\n".join(shown))
 
 
 async def _handle_confirm(conn, query, commitment_id, context) -> None:
@@ -195,6 +302,17 @@ async def handle_error(update, context) -> None:
             pass
 
 
+async def _register_commands(application) -> None:
+    # Populates the "/" menu in Telegram. A convenience only, so never let a
+    # failure here (e.g. a network blip at startup) stop the bot.
+    try:
+        await application.bot.set_my_commands(
+            [telegram.BotCommand(name, description) for name, description in BOT_COMMANDS]
+        )
+    except Exception as e:
+        logger.warning("Could not register the Telegram command menu: %s", e)
+
+
 def send_reminder(reminder: dict) -> None:
     async def _send():
         bot_client = telegram.Bot(token=config.TELEGRAM_BOT_TOKEN)
@@ -219,11 +337,15 @@ def build_app():
         .get_updates_read_timeout(20.0)
         .get_updates_write_timeout(20.0)
         .get_updates_pool_timeout(5.0)
+        .post_init(_register_commands)
         .build()
     )
     app.bot_data["conn"] = conn
     app.bot_data["client"] = client
+    app.bot_data["code_version"] = _git_version()
 
+    app.add_handler(CommandHandler("feedback", handle_feedback))
+    app.add_handler(CommandHandler("help", handle_help))
     app.add_handler(CommandHandler("open", handle_open))
     app.add_handler(CommandHandler("week", handle_week))
     app.add_handler(CallbackQueryHandler(handle_button))

@@ -220,3 +220,281 @@ def test_build_app_registers_an_error_handler(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "fake-key-for-test")
     app = bot.build_app()
     assert len(app.error_handlers) > 0
+
+
+# --- Dogfooding fixes (2026-11-06) -------------------------------------
+
+from datetime import date, timedelta
+
+from tests.conftest import FakeAnthropicClient
+
+
+def _first_text(message_content):
+    return message_content if isinstance(message_content, str) else ""
+
+
+@pytest.mark.asyncio
+async def test_second_message_sees_the_first_exchange(tmp_db_conn):
+    # "That one is completed" failed because each message was handled in
+    # isolation. The agent must see the previous turns.
+    client = FakeAnthropicClient([
+        fake_text_response("Noted the chicken."),
+        fake_text_response("Marked it done."),
+    ])
+    context = FakeContext(conn=tmp_db_conn, client=client)
+
+    await bot.handle_message(FakeUpdate("Bought the chicken"), context)
+    await bot.handle_message(FakeUpdate("That one is completed"), context)
+
+    second_call = client.calls[1]["messages"]
+    contents = [_first_text(m["content"]) for m in second_call]
+    assert any("Bought the chicken" in c for c in contents)
+    assert any(c == "Noted the chicken." for c in contents)
+    assert second_call[-1]["content"].endswith("That one is completed")
+
+
+@pytest.mark.asyncio
+async def test_week_output_and_idea_are_remembered_for_the_next_message(
+    tmp_db_conn, monkeypatch
+):
+    # The screenshot: /week showed an "Idea: ...", then the user replied
+    # "That one is completed". The Idea never reached the agent.
+    monkeypatch.setattr(
+        agent, "get_proactive_suggestion",
+        lambda conn, client: "Pick up the organic chicken breast.",
+    )
+    client = FakeAnthropicClient([fake_text_response("Done, marked.")])
+    context = FakeContext(conn=tmp_db_conn, client=client)
+
+    await bot.handle_week(FakeUpdate(), context)
+    await bot.handle_message(FakeUpdate("That one is completed"), context)
+
+    sent = client.calls[0]["messages"]
+    flattened = " ".join(_first_text(m["content"]) for m in sent)
+    assert "Pick up the organic chicken breast." in flattened
+    assert sent[0]["role"] == "user"
+
+
+@pytest.mark.asyncio
+async def test_history_is_capped(tmp_db_conn):
+    client = FakeAnthropicClient([fake_text_response("ok")] * 30)
+    context = FakeContext(conn=tmp_db_conn, client=client)
+    for i in range(30):
+        await bot.handle_message(FakeUpdate(f"message {i}"), context)
+    assert len(context.bot_data["history"]) <= bot.HISTORY_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_markdown_asterisks_are_not_sent_to_telegram(tmp_db_conn):
+    client = FakeAnthropicClient([
+        fake_text_response("- **#5:** Pick up chicken\n- **#3:** Call Clark's"),
+    ])
+    context = FakeContext(conn=tmp_db_conn, client=client)
+    update = FakeUpdate("which are open?")
+
+    await bot.handle_message(update, context)
+
+    assert "**" not in update.message.replies[0]
+    assert "#5: Pick up chicken" in update.message.replies[0]
+
+
+@pytest.mark.asyncio
+async def test_week_shows_ids_and_flags_overdue(tmp_db_conn, monkeypatch):
+    monkeypatch.setattr(agent, "get_proactive_suggestion", lambda conn, client: None)
+    note_id = db.insert_note(tmp_db_conn, "x", "ask", "2026-10-30")
+    overdue_id = db.insert_commitment(tmp_db_conn, note_id, "old thing", "2000-01-01")
+    soon = (date.today() + timedelta(days=3)).isoformat()
+    soon_id = db.insert_commitment(tmp_db_conn, note_id, "soon thing", soon)
+
+    update = FakeUpdate()
+    await bot.handle_week(update, FakeContext(conn=tmp_db_conn))
+
+    text = update.message.replies[0]
+    old_line = next(l for l in text.splitlines() if "old thing" in l)
+    soon_line = next(l for l in text.splitlines() if "soon thing" in l)
+    assert f"#{overdue_id}" in old_line and "overdue" in old_line.lower()
+    assert f"#{soon_id}" in soon_line and "overdue" not in soon_line.lower()
+
+
+@pytest.mark.asyncio
+async def test_open_shows_ids(tmp_db_conn, fake_update, fake_context):
+    note_id = db.insert_note(tmp_db_conn, "x", "ask", "2026-10-30")
+    cid = db.insert_commitment(tmp_db_conn, note_id, "organize the garage", "2999-01-01")
+    await bot.handle_open(fake_update, fake_context)
+    assert f"#{cid}" in fake_update.message.replies[0]
+
+
+# --- /help and the Telegram command menu (2026-11-06) -------------------
+
+from telegram.ext import CommandHandler
+
+
+@pytest.mark.asyncio
+async def test_help_lists_every_command(fake_update, fake_context):
+    await bot.handle_help(fake_update, fake_context)
+    text = fake_update.message.replies[0]
+    for name, _description in bot.BOT_COMMANDS:
+        assert f"/{name}" in text
+
+
+@pytest.mark.asyncio
+async def test_help_ignores_other_chats(tmp_db_conn):
+    update = FakeUpdate()
+    update.effective_chat = FakeChat(id=999)
+    await bot.handle_help(update, FakeContext(conn=tmp_db_conn))
+    assert update.message.replies == []
+
+
+def test_command_menu_matches_registered_command_handlers(tmp_path, monkeypatch):
+    # The menu Telegram shows must not drift from what the bot handles.
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "fresh.db"))
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "123456:FAKE-TOKEN-FOR-TEST")
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "fake-key-for-test")
+    app = bot.build_app()
+    handled = {
+        command
+        for group in app.handlers.values()
+        for handler in group
+        if isinstance(handler, CommandHandler)
+        for command in handler.commands
+    }
+    assert handled == {name for name, _ in bot.BOT_COMMANDS}
+    assert app.post_init is bot._register_commands
+
+
+class _RecordingBot:
+    def __init__(self, error=None):
+        self.error = error
+        self.commands = None
+
+    async def set_my_commands(self, commands):
+        if self.error:
+            raise self.error
+        self.commands = commands
+
+
+class _FakeApplication:
+    def __init__(self, bot_obj):
+        self.bot = bot_obj
+
+
+@pytest.mark.asyncio
+async def test_register_commands_publishes_the_menu():
+    recorder = _RecordingBot()
+    await bot._register_commands(_FakeApplication(recorder))
+    assert [(c.command, c.description) for c in recorder.commands] == list(bot.BOT_COMMANDS)
+
+
+@pytest.mark.asyncio
+async def test_register_commands_failure_does_not_stop_the_bot(caplog):
+    # The menu is a convenience; a network blip at startup must not crash the bot.
+    recorder = _RecordingBot(error=RuntimeError("telegram unreachable"))
+    with caplog.at_level(logging.WARNING):
+        await bot._register_commands(_FakeApplication(recorder))
+    assert "telegram unreachable" in caplog.text
+
+
+# --- /feedback (2026-11-06) ----------------------------------------------
+
+import subprocess
+
+from tests.conftest import FakeTelegramMessage
+
+
+def _feedback_context(conn, history=None, code_version="abc1234"):
+    context = FakeContext(conn=conn, client=FakeAnthropicClient([]))
+    context.bot_data["code_version"] = code_version
+    if history is not None:
+        context.bot_data["history"] = history
+    return context
+
+
+@pytest.mark.asyncio
+async def test_feedback_saves_note_reply_context_and_version(tmp_db_conn):
+    history = [{"role": "user", "content": "/week"}, {"role": "assistant", "content": "Due..."}]
+    context = _feedback_context(tmp_db_conn, history)
+    update = FakeUpdate("/feedback this was the wrong item")
+    update.message.reply_to_message = FakeTelegramMessage("Idea: pick up the chicken")
+
+    await bot.handle_feedback(update, context)
+
+    [flag] = db.list_feedback(tmp_db_conn)
+    assert flag["note"] == "this was the wrong item"
+    assert flag["replied_to_text"] == "Idea: pick up the chicken"
+    assert flag["recent_turns"] == history
+    assert flag["code_version"] == "abc1234"
+    assert update.message.replies == [f"Logged #{flag['id']}"]
+
+
+@pytest.mark.asyncio
+async def test_feedback_without_a_reply_still_saves_with_recent_turns(tmp_db_conn):
+    history = [{"role": "user", "content": "hi"}]
+    context = _feedback_context(tmp_db_conn, history)
+    update = FakeUpdate("/feedback replies feel slow")
+
+    await bot.handle_feedback(update, context)
+
+    [flag] = db.list_feedback(tmp_db_conn)
+    assert flag["note"] == "replies feel slow"
+    assert flag["replied_to_text"] == ""
+    assert flag["recent_turns"] == history
+
+
+@pytest.mark.asyncio
+async def test_feedback_reply_with_no_note_still_saves(tmp_db_conn):
+    # The flagged message is itself the information.
+    update = FakeUpdate("/feedback")
+    update.message.reply_to_message = FakeTelegramMessage("some bot reply")
+    await bot.handle_feedback(update, _feedback_context(tmp_db_conn))
+    [flag] = db.list_feedback(tmp_db_conn)
+    assert flag["note"] == "" and flag["replied_to_text"] == "some bot reply"
+
+
+@pytest.mark.asyncio
+async def test_feedback_with_no_note_and_no_reply_shows_usage_and_saves_nothing(tmp_db_conn):
+    update = FakeUpdate("/feedback")
+    await bot.handle_feedback(update, _feedback_context(tmp_db_conn))
+    assert db.list_feedback(tmp_db_conn) == []
+    assert "/feedback" in update.message.replies[0]
+
+
+@pytest.mark.asyncio
+async def test_feedback_accepts_the_botname_form_and_multiline_notes(tmp_db_conn):
+    update = FakeUpdate("/feedback@follow_through_bot line one\nline two")
+    await bot.handle_feedback(update, _feedback_context(tmp_db_conn))
+    [flag] = db.list_feedback(tmp_db_conn)
+    assert flag["note"] == "line one\nline two"
+
+
+@pytest.mark.asyncio
+async def test_feedback_ignores_other_chats(tmp_db_conn):
+    update = FakeUpdate("/feedback hello")
+    update.effective_chat = FakeChat(id=999)
+    await bot.handle_feedback(update, _feedback_context(tmp_db_conn))
+    assert db.list_feedback(tmp_db_conn) == []
+    assert update.message.replies == []
+
+
+@pytest.mark.asyncio
+async def test_feedback_never_calls_the_model_or_pollutes_history(tmp_db_conn):
+    client = FakeAnthropicClient([])
+    context = FakeContext(conn=tmp_db_conn, client=client)
+    context.bot_data["history"] = []
+    await bot.handle_feedback(FakeUpdate("/feedback hello"), context)
+    assert client.calls == []
+    assert context.bot_data["history"] == []
+
+
+def test_git_version_falls_back_to_unknown(monkeypatch):
+    def boom(*args, **kwargs):
+        raise FileNotFoundError("git")
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert bot._git_version() == "unknown"
+
+
+def test_build_app_records_the_code_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "fresh.db"))
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "123456:FAKE-TOKEN-FOR-TEST")
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "fake-key-for-test")
+    monkeypatch.setattr(bot, "_git_version", lambda: "abc1234")
+    assert bot.build_app().bot_data["code_version"] == "abc1234"
