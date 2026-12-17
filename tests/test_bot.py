@@ -262,6 +262,50 @@ def test_build_app_registers_an_error_handler(tmp_path, monkeypatch):
     assert len(app.error_handlers) > 0
 
 
+@pytest.mark.asyncio
+async def test_handle_unsupported_replies_in_the_authorized_chat(fake_update, fake_context):
+    await bot.handle_unsupported(fake_update, fake_context)
+    assert fake_update.message.replies == [
+        "I only read text messages for now. Type it out and I'll capture it."
+    ]
+
+
+@pytest.mark.asyncio
+async def test_handle_unsupported_stays_silent_for_other_chats(fake_context):
+    update = FakeUpdate()
+    update.effective_chat = FakeChat(id=999)
+    await bot.handle_unsupported(update, fake_context)
+    assert update.message.replies == []
+
+
+def test_a_photo_with_a_caption_goes_to_the_unsupported_handler_not_the_text_handler(tmp_path, monkeypatch):
+    # filters.TEXT does not match captions, so a captioned photo must not be
+    # mistaken for a note, and must not fall through to silence either.
+    import telegram
+    from telegram.ext import MessageHandler
+
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "fresh.db"))
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "123456:FAKE-TOKEN-FOR-TEST")
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "fake-key-for-test")
+    app = bot.build_app()
+    photo_update = telegram.Update.de_json(
+        {
+            "update_id": 1,
+            "message": {
+                "message_id": 1,
+                "date": 0,
+                "chat": {"id": 1, "type": "private"},
+                "photo": [{"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}],
+                "caption": "she loved this vase",
+            },
+        },
+        bot=None,
+    )
+    handlers = [h for group in app.handlers.values() for h in group if isinstance(h, MessageHandler)]
+    matching = [h.callback for h in handlers if h.check_update(photo_update)]
+    assert matching == [bot.handle_unsupported]
+
+
 # --- Dogfooding fixes (2026-11-06) -------------------------------------
 
 from datetime import date, timedelta

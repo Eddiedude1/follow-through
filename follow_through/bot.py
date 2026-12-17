@@ -291,6 +291,17 @@ async def handle_button(update, context) -> None:
     await _BUTTON_HANDLERS[action](conn, query, commitment_id, context)
 
 
+async def handle_unsupported(update, context) -> None:
+    # Photos, stickers, voice notes and files have no text for the agent to read.
+    # Say so instead of leaving the owner wondering why nothing came back.
+    if not _is_authorized_chat(update.effective_chat.id):
+        return
+
+    await update.message.reply_text(
+        "I only read text messages for now. Type it out and I'll capture it."
+    )
+
+
 _GENERIC_ERROR_MESSAGE = "Something went wrong handling that. Try again?"
 _CLAUDE_KEY_REJECTED_MESSAGE = (
     "I can't reach Claude: my API key was rejected (expired or revoked). "
@@ -371,6 +382,12 @@ def build_app():
     app.add_handler(CommandHandler("week", handle_week))
     app.add_handler(CallbackQueryHandler(handle_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(
+        MessageHandler(
+            filters.ALL & ~filters.TEXT & ~filters.COMMAND & ~filters.StatusUpdate.ALL,
+            handle_unsupported,
+        )
+    )
     app.add_error_handler(handle_error)
 
     return app
