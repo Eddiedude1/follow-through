@@ -1,3 +1,5 @@
+import logging
+
 from follow_through import config, db, scheduler
 
 
@@ -38,3 +40,46 @@ def test_connect_initializes_schema_on_a_fresh_db(tmp_path, monkeypatch):
     tables = {r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"notes", "commitments", "reminders"} <= tables
+
+
+def _two_due_reminders(conn):
+    note_id = db.insert_note(conn, "x", "ask", "2026-10-30")
+    first = db.insert_commitment(conn, note_id, "a", "2026-11-02")
+    second = db.insert_commitment(conn, note_id, "b", "2026-11-02")
+    db.insert_reminder(conn, first, "2026-11-02T09:00:00", "first")
+    db.insert_reminder(conn, second, "2026-11-02T09:00:00", "second")
+
+
+def test_one_failing_reminder_does_not_block_the_others(tmp_db_conn):
+    _two_due_reminders(tmp_db_conn)
+    sent = []
+
+    def send(reminder):
+        if reminder["text"] == "first":
+            raise RuntimeError("telegram down")
+        sent.append(reminder["text"])
+
+    assert scheduler.fire_due_reminders(tmp_db_conn, "2026-11-02T09:00:00", send) == 1
+    assert sent == ["second"]
+
+
+def test_a_failed_reminder_stays_unsent_and_retries_next_cycle(tmp_db_conn):
+    _two_due_reminders(tmp_db_conn)
+
+    def always_fail(reminder):
+        raise RuntimeError("telegram down")
+
+    assert scheduler.fire_due_reminders(tmp_db_conn, "2026-11-02T09:00:00", always_fail) == 0
+    retried = []
+    assert scheduler.fire_due_reminders(tmp_db_conn, "2026-11-02T09:00:00", retried.append) == 2
+
+
+def test_a_failed_send_is_logged(tmp_db_conn, caplog):
+    _two_due_reminders(tmp_db_conn)
+
+    def always_fail(reminder):
+        raise RuntimeError("telegram down")
+
+    with caplog.at_level(logging.ERROR):
+        scheduler.fire_due_reminders(tmp_db_conn, "2026-11-02T09:00:00", always_fail)
+    assert "telegram down" in caplog.text
