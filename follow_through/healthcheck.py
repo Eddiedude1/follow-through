@@ -51,6 +51,10 @@ def check_anthropic(api_key, opener=urllib.request.urlopen) -> list[str]:
         status = _http_status("https://api.anthropic.com/v1/models", headers, opener)
     except OSError as e:
         return [f"Anthropic API unreachable: {str(e).replace(api_key, '<key>') if api_key else e}"]
+    except Exception as e:
+        # Not a plain network error (a captive portal's bad reply, a malformed key).
+        # Report only the type: the message can contain the key.
+        return [f"Anthropic API check failed ({type(e).__name__})"]
     if status == 200:
         return []
     if status in (401, 403):
@@ -63,6 +67,9 @@ def check_telegram(token, opener=urllib.request.urlopen) -> list[str]:
         status = _http_status(f"https://api.telegram.org/bot{token}/getMe", {}, opener)
     except OSError as e:
         return [f"Telegram API unreachable: {str(e).replace(token, '<token>') if token else e}"]
+    except Exception as e:
+        # Report only the type: the message can contain the request URL, which holds the token.
+        return [f"Telegram API check failed ({type(e).__name__})"]
     if status == 200:
         return []
     if status in (401, 403, 404):

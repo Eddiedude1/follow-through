@@ -306,6 +306,50 @@ def test_a_photo_with_a_caption_goes_to_the_unsupported_handler_not_the_text_han
     assert matching == [bot.handle_unsupported]
 
 
+def test_an_edited_photo_caption_is_ignored_not_turned_into_an_error(tmp_path, monkeypatch):
+    # Edited messages arrive as `edited_message` updates, where update.message is
+    # None. Replying to one would raise and send the generic "Something went wrong".
+    import telegram
+    from telegram.ext import MessageHandler
+
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "fresh.db"))
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "123456:FAKE-TOKEN-FOR-TEST")
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "fake-key-for-test")
+    app = bot.build_app()
+    edited = telegram.Update.de_json(
+        {
+            "update_id": 2,
+            "edited_message": {
+                "message_id": 1,
+                "date": 0,
+                "edit_date": 1,
+                "chat": {"id": 1, "type": "private"},
+                "photo": [{"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}],
+                "caption": "she loved this vase, edited",
+            },
+        },
+        bot=None,
+    )
+    handlers = [h for group in app.handlers.values() for h in group if isinstance(h, MessageHandler)]
+    assert [h.callback for h in handlers if h.check_update(edited)] == []
+
+
+@pytest.mark.asyncio
+async def test_handle_error_says_when_the_spend_limit_was_reached(fake_update, fake_context):
+    fake_context.error = make_anthropic_error(
+        anthropic.BadRequestError, 400,
+        "You have reached your specified API usage limits. You will regain access on 2027-01-01.")
+    await bot.handle_error(fake_update, fake_context)
+    assert "spend limit" in fake_update.effective_chat.sent[0]
+
+
+@pytest.mark.asyncio
+async def test_handle_error_treats_a_402_billing_error_as_no_credit(fake_update, fake_context):
+    fake_context.error = make_anthropic_error(anthropic.APIStatusError, 402, "billing_error")
+    await bot.handle_error(fake_update, fake_context)
+    assert "no credit" in fake_update.effective_chat.sent[0]
+
+
 # --- Dogfooding fixes (2026-11-06) -------------------------------------
 
 from datetime import date, timedelta

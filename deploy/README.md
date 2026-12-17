@@ -189,6 +189,8 @@ What a health-check message means:
 
 If the Pi or its network is down entirely, the health check can't message you either; a silent day is the signal.
 
+**What the health check can't see.** It verifies that the key is *accepted*, using a free endpoint. It does not check that the account still has credit or that a spend limit hasn't been reached, because that would need a paid call every hour. Those two cases show up the next time you message the bot, which replies "no credit left" or "spend limit has been reached". If you set a spend limit (recommended below), expect that reply when it is hit.
+
 **API key hygiene.** When you create the key in the Anthropic console, choose its expiration deliberately and write the date down (a key set to expire is exactly what caused the outage above). Set a monthly spend limit on the workspace, give the key a dedicated name such as `rambo-pi`, and keep `.env` readable only by you (`chmod 600 .env`). To rotate: edit the `ANTHROPIC_API_KEY=` line in `.env`, then `sudo systemctl restart follow-through-bot` (the bot only reads `.env` at startup; the scheduler never calls Claude).
 
 ## Tools installed on the Pi
@@ -214,8 +216,8 @@ sqlite3 follow_through.db "SELECT * FROM commitments;"
 
 ## Troubleshooting
 
-**The bot says "I can't reach Claude: my API key was rejected" or "...no credit left":**
-Those two replies are deliberate: Claude refused the call. Rotate the key (section 10) or add credit in the Anthropic console, then restart `follow-through-bot`.
+**The bot says "I can't reach Claude: my API key was rejected", "...no credit left" or "...spend limit has been reached":**
+Those replies are deliberate: Claude refused the call. Rotate the key (section 10), add credit, or raise or wait out the spend limit in the Anthropic console. Restart `follow-through-bot` only after changing the key.
 
 **The bot replies "I only read text messages for now":**
 Expected. Photos, stickers, voice notes and files (and captions on photos) aren't read; type the note out instead.

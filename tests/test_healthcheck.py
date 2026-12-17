@@ -1,3 +1,4 @@
+import http.client
 import json
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -125,6 +126,26 @@ def test_check_telegram_unreachable_never_leaks_the_token():
     out = healthcheck.check_telegram("SECRET123", opener=FakeOpener({"getMe": err}))
     assert len(out) == 1 and out[0].startswith("Telegram API unreachable:")
     assert "SECRET123" not in out[0]
+
+
+def test_check_anthropic_survives_a_non_oserror_http_failure():
+    err = http.client.BadStatusLine("captive portal")
+    out = healthcheck.check_anthropic("k", opener=FakeOpener({"api.anthropic.com": err}))
+    assert out == ["Anthropic API check failed (BadStatusLine)"]
+
+
+def test_check_anthropic_never_leaks_the_key_from_a_malformed_header_error():
+    err = ValueError("Invalid header value 'SECRETKEY'")
+    out = healthcheck.check_anthropic("SECRETKEY", opener=FakeOpener({"api.anthropic.com": err}))
+    assert out == ["Anthropic API check failed (ValueError)"]
+    assert "SECRETKEY" not in "".join(out)
+
+
+def test_check_telegram_never_leaks_the_token_from_an_invalid_url_error():
+    err = http.client.InvalidURL("URL can't contain control characters. '/botSEC RET/getMe'")
+    out = healthcheck.check_telegram("SEC RET", opener=FakeOpener({"getMe": err}))
+    assert out == ["Telegram API check failed (InvalidURL)"]
+    assert "SEC" not in "".join(out)
 
 
 # --- should_alert / record_alert / clear_state ------------------------------

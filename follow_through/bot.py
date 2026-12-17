@@ -311,6 +311,10 @@ _CLAUDE_NO_CREDIT_MESSAGE = (
     "I can't reach Claude: the Anthropic account has no credit left. "
     "Add credit in the Anthropic console."
 )
+_CLAUDE_SPEND_LIMIT_MESSAGE = (
+    "I can't reach Claude: the Anthropic spend limit has been reached. "
+    "Raise it, or wait for it to reset, in the Anthropic console."
+)
 
 
 def _claude_failure_message(error: BaseException | None) -> str | None:
@@ -318,8 +322,14 @@ def _claude_failure_message(error: BaseException | None) -> str | None:
     # so say so plainly. Any other error keeps the generic reply.
     if isinstance(error, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
         return _CLAUDE_KEY_REJECTED_MESSAGE
-    if isinstance(error, anthropic.BadRequestError) and "credit balance" in str(error).lower():
+    if isinstance(error, anthropic.APIStatusError) and error.status_code == 402:
         return _CLAUDE_NO_CREDIT_MESSAGE
+    if isinstance(error, anthropic.BadRequestError):
+        text = str(error).lower()
+        if "credit balance" in text:
+            return _CLAUDE_NO_CREDIT_MESSAGE
+        if "usage limits" in text:
+            return _CLAUDE_SPEND_LIMIT_MESSAGE
     return None
 
 
@@ -384,7 +394,10 @@ def build_app():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(
         MessageHandler(
-            filters.ALL & ~filters.TEXT & ~filters.COMMAND & ~filters.StatusUpdate.ALL,
+            filters.UpdateType.MESSAGE
+            & ~filters.TEXT
+            & ~filters.COMMAND
+            & ~filters.StatusUpdate.ALL,
             handle_unsupported,
         )
     )
