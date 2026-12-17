@@ -391,7 +391,9 @@ def build_app():
     app.add_handler(CommandHandler("open", handle_open))
     app.add_handler(CommandHandler("week", handle_week))
     app.add_handler(CallbackQueryHandler(handle_button))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(
+        MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message)
+    )
     app.add_handler(
         MessageHandler(
             filters.UpdateType.MESSAGE

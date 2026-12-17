@@ -334,6 +334,32 @@ def test_an_edited_photo_caption_is_ignored_not_turned_into_an_error(tmp_path, m
     assert [h.callback for h in handlers if h.check_update(edited)] == []
 
 
+def test_an_edited_text_message_is_ignored_not_turned_into_an_error(tmp_path, monkeypatch):
+    # Same trap as an edited photo: update.message is None on an edited_message update.
+    import telegram
+    from telegram.ext import MessageHandler
+
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "fresh.db"))
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "123456:FAKE-TOKEN-FOR-TEST")
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "fake-key-for-test")
+    app = bot.build_app()
+    edited = telegram.Update.de_json(
+        {
+            "update_id": 3,
+            "edited_message": {
+                "message_id": 1,
+                "date": 0,
+                "edit_date": 1,
+                "chat": {"id": 1, "type": "private"},
+                "text": "buy her flowers, edited",
+            },
+        },
+        bot=None,
+    )
+    handlers = [h for group in app.handlers.values() for h in group if isinstance(h, MessageHandler)]
+    assert [h.callback for h in handlers if h.check_update(edited)] == []
+
+
 @pytest.mark.asyncio
 async def test_handle_error_says_when_the_spend_limit_was_reached(fake_update, fake_context):
     fake_context.error = make_anthropic_error(

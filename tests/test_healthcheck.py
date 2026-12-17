@@ -1,5 +1,6 @@
 import http.client
 import json
+import subprocess
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -78,6 +79,21 @@ def test_check_services_survives_a_missing_systemctl():
         raise FileNotFoundError("systemctl")
 
     assert len(healthcheck.check_services(run=run)) == 2
+
+
+def test_check_services_gives_systemctl_a_timeout_and_reports_a_hang():
+    seen = []
+
+    def run(cmd, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    out = healthcheck.check_services(run=run)
+    assert seen == [10, 10]
+    assert out == [
+        "service follow-through-bot is not active (systemctl timed out)",
+        "service follow-through-scheduler is not active (systemctl timed out)",
+    ]
 
 
 # --- check_anthropic / check_telegram ---------------------------------------
@@ -178,6 +194,21 @@ def test_should_alert_treats_a_corrupt_state_file_as_no_prior_alert(tmp_path):
     assert healthcheck.should_alert(path, ["x"], NOW) is True
 
 
+def test_should_alert_ignores_a_change_in_the_detail_of_the_same_failure(tmp_path):
+    # A crash-looping service flips between "activating" and "failed"; that is one problem.
+    path = tmp_path / "s.json"
+    healthcheck.record_alert(path, ["service follow-through-bot is not active (activating)"], NOW)
+    changed = ["service follow-through-bot is not active (failed)"]
+    assert healthcheck.should_alert(path, changed, NOW + timedelta(hours=1)) is False
+
+
+def test_should_alert_ignores_a_change_in_unreachable_error_text(tmp_path):
+    path = tmp_path / "s.json"
+    healthcheck.record_alert(path, ["Anthropic API unreachable: timed out"], NOW)
+    changed = ["Anthropic API unreachable: [Errno -3] Temporary failure in name resolution"]
+    assert healthcheck.should_alert(path, changed, NOW + timedelta(hours=1)) is False
+
+
 def test_no_failures_means_no_alert_and_clear_state_removes_the_file(tmp_path):
     path = tmp_path / "s.json"
     healthcheck.record_alert(path, ["x"], NOW)
@@ -252,3 +283,68 @@ def test_main_clears_the_state_once_healthy_so_a_new_failure_alerts_at_once(conf
     bad_again = FakeOpener({"api.anthropic.com": 401, "getMe": 200, "sendMessage": 200})
     healthcheck.main(opener=bad_again, run=fake_run(ALL_ACTIVE), now=NOW + timedelta(hours=2))
     assert len(bad_again.sent_messages()) == 1
+
+
+# --- main: hardening from the code review -------------------------------------
+
+def test_main_does_not_alert_on_a_single_transient_anthropic_error(configured):
+    opener = FakeOpener({"api.anthropic.com": 529, "getMe": 200, "sendMessage": 200})
+    assert healthcheck.main(opener=opener, run=fake_run(ALL_ACTIVE), now=NOW) == 0
+    assert opener.sent_messages() == []
+
+
+def test_main_alerts_when_a_transient_error_persists_for_two_runs(configured):
+    opener = FakeOpener({"api.anthropic.com": 529, "getMe": 200, "sendMessage": 200})
+    healthcheck.main(opener=opener, run=fake_run(ALL_ACTIVE), now=NOW)
+    assert opener.sent_messages() == []
+    code = healthcheck.main(opener=opener, run=fake_run(ALL_ACTIVE), now=NOW + timedelta(hours=1))
+    assert code == 1
+    assert len(opener.sent_messages()) == 1
+
+
+def test_main_forgets_a_transient_error_that_cleared(configured):
+    flaky = FakeOpener({"api.anthropic.com": 429, "getMe": 200, "sendMessage": 200})
+    healthy = FakeOpener({"api.anthropic.com": 200, "getMe": 200})
+    healthcheck.main(opener=flaky, run=fake_run(ALL_ACTIVE), now=NOW)
+    healthcheck.main(opener=healthy, run=fake_run(ALL_ACTIVE), now=NOW + timedelta(hours=1))
+    healthcheck.main(opener=flaky, run=fake_run(ALL_ACTIVE), now=NOW + timedelta(hours=2))
+    assert flaky.sent_messages() == []
+
+
+def test_main_still_alerts_at_once_for_a_rejected_key_even_with_a_transient_error_pending(configured):
+    healthcheck.main(opener=FakeOpener({"api.anthropic.com": 529, "getMe": 200}),
+                     run=fake_run(ALL_ACTIVE), now=NOW)
+    opener = FakeOpener({"api.anthropic.com": 401, "getMe": 200, "sendMessage": 200})
+    assert healthcheck.main(opener=opener, run=fake_run(ALL_ACTIVE), now=NOW + timedelta(hours=1)) == 1
+    assert len(opener.sent_messages()) == 1
+
+
+def test_main_refuses_to_run_without_credentials_and_says_why(configured, monkeypatch, capsys):
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "")
+    opener = FakeOpener({})
+    assert healthcheck.main(opener=opener, run=fake_run(ALL_ACTIVE), now=NOW) == 2
+    err = capsys.readouterr().err
+    assert "TELEGRAM_BOT_TOKEN" in err and ".env" in err
+    assert opener.requests == []
+
+
+def test_main_reports_a_state_write_failure_separately_from_a_send_failure(configured, monkeypatch, capsys):
+    def boom(*args, **kwargs):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(healthcheck, "record_alert", boom)
+    opener = FakeOpener({"api.anthropic.com": 401, "getMe": 200, "sendMessage": 200})
+    assert healthcheck.main(opener=opener, run=fake_run(ALL_ACTIVE), now=NOW) == 1
+    assert len(opener.sent_messages()) == 1
+    err = capsys.readouterr().err
+    assert "alert was sent but the state file could not be saved" in err
+    assert "could not send" not in err
+
+
+def test_main_survives_a_state_file_that_cannot_be_cleared(configured, monkeypatch):
+    def boom(*args, **kwargs):
+        raise PermissionError("not yours")
+
+    monkeypatch.setattr(healthcheck, "clear_state", boom)
+    opener = FakeOpener({"api.anthropic.com": 200, "getMe": 200})
+    assert healthcheck.main(opener=opener, run=fake_run(ALL_ACTIVE), now=NOW) == 0

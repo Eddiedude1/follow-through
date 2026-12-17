@@ -187,6 +187,12 @@ What a health-check message means:
 | `service ... is not active (activating)` | The service is crash-looping. Check `journalctl -u <service> -n 40 --no-pager -o cat`. |
 | `... unreachable` | The Pi can't reach the internet or DNS is failing. Check the router, then the Troubleshooting section below. |
 
+A few behaviours worth knowing:
+
+- **One blip doesn't alert.** A single HTTP 429 or 5xx from Anthropic is usually their side; you're only told if the same problem shows up on two runs in a row. A rejected key or a stopped service alerts immediately.
+- **Repeats are per problem, not per wording.** A service flipping between `activating` and `failed`, or an error whose text changes from "timed out" to a DNS error, counts as one problem and alerts once per 6 hours.
+- **"... not set. Is .env being loaded?"** (in `healthcheck.log`, exit code 2) means the script couldn't find your `.env`, almost always because the cron line is missing its `cd /home/<username>/follow-through &&` prefix. No checks run and no alert is sent until that's fixed.
+
 If the Pi or its network is down entirely, the health check can't message you either; a silent day is the signal.
 
 **What the health check can't see.** It verifies that the key is *accepted*, using a free endpoint. It does not check that the account still has credit or that a spend limit hasn't been reached, because that would need a paid call every hour. Those two cases show up the next time you message the bot, which replies "no credit left" or "spend limit has been reached". If you set a spend limit (recommended below), expect that reply when it is hit.
